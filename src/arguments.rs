@@ -15,8 +15,7 @@
 
 //! Provides the command's arguments and implements a method for parsing them.
 
-use std::fmt::Display;
-use std::num::IntErrorKind;
+use std::num::{IntErrorKind, NonZero};
 use std::path::{Path, PathBuf};
 
 use carp::{ArgumentOrPositional, Parser};
@@ -93,53 +92,41 @@ Tree Arguments:
   -d, --depth <depth>           Determines how many layers deep the tree should display"
 );
 
-/// A result of trying to parse the application's command-line arguments.
-pub enum ParseResult {
-    /// The arguments were successfully parsed.
-    Ok(Arguments),
-    /// Parsing failed and the program should exit with a code.
-    Exit(u8),
-}
-
-/// Return a [`ParseResult::Exit`] and print the given value.
-#[inline]
-fn exit_and_print(code: u8, display: impl Display) -> ParseResult {
-    if code == SUCCESS {
-        println!("{display}");
-    } else {
-        eprintln!("{display}");
-    }
-
-    ParseResult::Exit(code)
-}
-
 /// Parses the application's command-line arguments from its invocation.
-pub fn parse_arguments() -> ParseResult {
+pub fn parse_arguments() -> Result<Arguments, u8> {
     let arguments: Box<[_]> = std::env::args().skip(1).collect();
     let mut parser = Parser::new(arguments.iter().map(String::as_str));
     let mut arguments = Arguments::default();
 
     while let Some(argument_or_positional) = match parser.parse_next() {
         Ok(argument_or_positional) => argument_or_positional,
-        Err(error) => return self::exit_and_print(ERROR_CLI_USAGE, error),
-    } {
-        if let Some(output) = self::parse_argument(&mut arguments, &mut parser, argument_or_positional) {
-            return output;
+        Err(error) => {
+            eprintln!("{error}");
+
+            return Err(ERROR_GENERIC);
         }
+    } {
+        self::parse_argument(&mut arguments, &mut parser, argument_or_positional)?;
     }
 
     if arguments.command.is_none() {
-        return self::exit_and_print(ERROR_CLI_USAGE, "no subcommand was provided");
+        eprintln!("no subcommand was provided");
+
+        return Err(ERROR_CLI_USAGE);
     }
 
     if arguments.paths.is_empty() {
         match std::env::current_dir().and_then(|v| v.canonicalize()) {
             Ok(path) => arguments.paths.push(path.into_boxed_path()),
-            Err(error) => return self::exit_and_print(ERROR_GENERIC, error),
+            Err(error) => {
+                eprintln!("{error}");
+
+                return Err(ERROR_GENERIC);
+            }
         }
     }
 
-    ParseResult::Ok(arguments)
+    Ok(arguments)
 }
 
 /// Parses a single command-line argument.
@@ -147,7 +134,7 @@ fn parse_argument<'p, I>(
     arguments: &mut Arguments,
     parser: &mut Parser<&'p str, I>,
     argument: ArgumentOrPositional<&'p str>,
-) -> Option<ParseResult>
+) -> Result<(), u8>
 where
     I: Iterator<Item = &'p str>,
 {
@@ -155,118 +142,154 @@ where
     use carp::ArgumentOrPositional::{Argument, Positional};
 
     match argument {
-        Argument(Short('h') | Long("help")) => Some(self::exit_and_print(SUCCESS, HELP)),
-        Argument(Short('V') | Long("version")) => Some(self::exit_and_print(
-            SUCCESS,
-            format_args!("{} v{}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION")),
-        )),
+        Argument(Short('h') | Long("help")) => {
+            println!("{HELP}");
 
-        Argument(Long("color")) => self::parse_color(arguments, parser),
+            return Err(SUCCESS);
+        }
+        Argument(Short('V') | Long("version")) => {
+            println!("{} v{}", env!("CARGO_BIN_NAME"), env!("CARGO_PKG_VERSION"));
 
-        Argument(Short('a') | Long("all")) => {
-            arguments.show_hidden = true;
-            None
+            return Err(SUCCESS);
         }
 
-        Argument(Short('e') | Long("exclude")) => self::parse_exclude(arguments, parser),
-        Argument(Short('i') | Long("include")) => self::parse_include(arguments, parser),
-
-        Argument(Short('r') | Long("resolve-symlinks")) => {
-            arguments.resolve_symlinks = true;
-            None
+        Argument(Long("color")) => {
+            arguments.color = self::parse_assigned_value(parser, "color preference", |value| match value {
+                "auto" => Some(None),
+                "always" => Some(Some(true)),
+                "never" => Some(Some(false)),
+                _ => None,
+            })?;
         }
 
-        Argument(Long("sort")) => self::parse_sort(arguments, parser),
+        Argument(Short('a') | Long("all")) => arguments.show_hidden = true,
 
-        Argument(Short('m') | Long("mode")) if arguments.command.as_ref().is_some_and(SubCommand::is_list) => {
-            self::parse_mode(arguments, parser)
-        }
+        Argument(Short('e') | Long("exclude")) => self::parse_inclusion(arguments, parser, true)?,
+        Argument(Short('i') | Long("include")) => self::parse_inclusion(arguments, parser, false)?,
 
-        Argument(Short('s') | Long("size")) if arguments.command.as_ref().is_some_and(SubCommand::is_list) => {
-            self::parse_size(arguments, parser)
-        }
+        Argument(Short('r') | Long("resolve-symlinks")) => arguments.resolve_symlinks = true,
 
-        Argument(Long("created")) if arguments.command.as_ref().is_some_and(SubCommand::is_list) => {
-            self::parse_time(arguments, parser, TimeKind::Created)
-        }
-        Argument(Long("accessed")) if arguments.command.as_ref().is_some_and(SubCommand::is_list) => {
-            self::parse_time(arguments, parser, TimeKind::Accessed)
-        }
-        Argument(Long("modified")) if arguments.command.as_ref().is_some_and(SubCommand::is_list) => {
-            self::parse_time(arguments, parser, TimeKind::Modified)
-        }
+        Argument(Long("sort")) => self::parse_sort(arguments, parser)?,
 
-        Argument(Short('u') | Long("user")) if arguments.command.as_ref().is_some_and(SubCommand::is_list) => {
-            self::parse_owner(arguments, parser, OwnerKind::User)
+        Argument(Short('m') | Long("mode")) if let Some(SubCommand::List(command)) = arguments.command.as_mut() => {
+            command.mode = self::parse_assigned_value(parser, "mode visibility", |value| match value {
+                "hide" => Some(None),
+                "show" => Some(Some(ModeSection { extended: false })),
+                "extended" => Some(Some(ModeSection { extended: true })),
+                _ => None,
+            })?;
         }
-        Argument(Short('g') | Long("group")) if arguments.command.as_ref().is_some_and(SubCommand::is_list) => {
-            self::parse_owner(arguments, parser, OwnerKind::Group)
-        }
-
-        Argument(Short('d') | Long("depth")) if arguments.command.as_ref().is_some_and(SubCommand::is_tree) => {
-            self::parse_depth(arguments, parser)
+        Argument(Short('s') | Long("size")) if let Some(SubCommand::List(command)) = arguments.command.as_mut() => {
+            command.size = self::parse_assigned_value(parser, "size visibility", |value| match value {
+                "hide" => Some(None),
+                "simple" => Some(Some(SizeSection::Simple)),
+                "base-2" => Some(Some(SizeSection::Base2)),
+                "base-10" => Some(Some(SizeSection::Base10)),
+                _ => None,
+            })?;
         }
 
-        Positional(value) => self::parse_positional(arguments, value),
-        Argument(_) => Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("unexpected argument `{argument}`"))),
-    }
-}
+        Argument(Long("created")) if let Some(SubCommand::List(_)) = arguments.command => {
+            self::parse_time(arguments, parser, TimeKind::Created)?;
+        }
+        Argument(Long("accessed")) if let Some(SubCommand::List(_)) = arguments.command => {
+            self::parse_time(arguments, parser, TimeKind::Accessed)?;
+        }
+        Argument(Long("modified")) if let Some(SubCommand::List(_)) = arguments.command => {
+            self::parse_time(arguments, parser, TimeKind::Modified)?;
+        }
 
-/// Parses a single positional command-line argument.
-fn parse_positional(arguments: &mut Arguments, value: &str) -> Option<ParseResult> {
-    if arguments.command.is_some() {
-        match Path::new(value).canonicalize().map(PathBuf::into_boxed_path) {
+        Argument(Short('u') | Long("user")) if let Some(SubCommand::List(_)) = arguments.command => {
+            self::parse_owner(arguments, parser, OwnerKind::User)?;
+        }
+        Argument(Short('g') | Long("group")) if let Some(SubCommand::List(_)) = arguments.command => {
+            self::parse_owner(arguments, parser, OwnerKind::Group)?;
+        }
+
+        Argument(Short('d') | Long("depth")) if let Some(SubCommand::Tree(command)) = arguments.command.as_mut() => {
+            match self::parse_assigned_value(parser, "traversal depth", Some)?.parse::<NonZero<usize>>().map_or_else(
+                |error| if *error.kind() == IntErrorKind::Empty { Ok(None) } else { Err(error) },
+                |value| Ok(Some(value)),
+            ) {
+                Ok(max_depth) => command.max_depth = max_depth,
+                Err(error) => {
+                    eprintln!("invalid traversal depth: {error}");
+
+                    return Err(ERROR_CLI_USAGE);
+                }
+            }
+        }
+
+        Argument(_) => {
+            eprintln!("unexpected argument {argument:?}");
+
+            return Err(ERROR_CLI_USAGE);
+        }
+
+        Positional(command) if arguments.command.is_none() => {
+            arguments.command = Some(match command {
+                "list" => SubCommand::List(ListArguments::default()),
+                "tree" => SubCommand::Tree(TreeArguments::default()),
+                _ => {
+                    eprintln!("unknown subcommand {command:?}");
+
+                    return Err(ERROR_CLI_USAGE);
+                }
+            });
+        }
+        Positional(value) => match Path::new(value).canonicalize().map(PathBuf::into_boxed_path) {
             Ok(path) => {
                 if !arguments.paths.contains(&path) {
                     arguments.paths.push(path);
                 }
             }
-            Err(error) => return Some(self::exit_and_print(ERROR_GENERIC, error)),
-        }
-    } else {
-        arguments.command = Some(match value {
-            "list" => SubCommand::List(ListArguments::default()),
-            "tree" => SubCommand::Tree(TreeArguments::default()),
-            _ => return Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("unknown subcommand `{value}`"))),
-        });
+            Err(error) => {
+                eprintln!("{error}");
+
+                return Err(ERROR_GENERIC);
+            }
+        },
     }
 
-    None
+    Ok(())
 }
 
-/// Parses the color command-line argument.
-fn parse_color<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Option<ParseResult>
+/// Parse an assigned value into a value of type `T`.
+///
+/// # Errors
+///
+/// This function will return an error if parsing fails.
+#[inline]
+fn parse_assigned_value<'p, I, T, F>(parser: &mut Parser<&'p str, I>, name: &'static str, parse: F) -> Result<T, u8>
 where
     I: Iterator<Item = &'p str>,
+    F: FnOnce(&'p str) -> Option<T>,
 {
-    let Some(choice) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing color choice"));
-    };
+    let assigned_value = parser.parse_next_assigned_value().map_err(|error| {
+        eprintln!("{error}");
 
-    arguments.color = match choice {
-        "auto" => None,
-        "always" => Some(true),
-        "never" => Some(false),
-        v => return Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("invalid color choice '{v}'"))),
-    };
+        ERROR_GENERIC
+    })?;
 
-    None
+    let assigned_value = assigned_value.ok_or_else(|| {
+        eprintln!("missing {name}");
+
+        ERROR_CLI_USAGE
+    })?;
+
+    parse(assigned_value).ok_or_else(|| {
+        eprintln!("invalid {name} {assigned_value:?}");
+
+        ERROR_CLI_USAGE
+    })
 }
 
 /// Parses the sort command-line argument.
-fn parse_sort<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Option<ParseResult>
+fn parse_sort<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Result<(), u8>
 where
     I: Iterator<Item = &'p str>,
 {
-    let Some(orderings) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing sort order"));
-    };
+    let orderings = self::parse_assigned_value(parser, "sort order", Some)?;
 
     arguments.sort_order.clear();
 
@@ -285,192 +308,79 @@ where
             "hidden" => Some(SortOrderType::Hidden),
             _ => None,
         }) else {
-            return Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("invalid sort order '{string}'")));
+            eprintln!("invalid sort order {string:?}");
+
+            return Err(ERROR_CLI_USAGE);
         };
 
         arguments.sort_order.add(next, is_reversed);
     }
 
-    None
-}
-
-/// Parses the mode command-line argument.
-fn parse_mode<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Option<ParseResult>
-where
-    I: Iterator<Item = &'p str>,
-{
-    let Some(choice) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing mode visibility"));
-    };
-
-    let Some(SubCommand::List(ListArguments { mode, .. })) = arguments.command.as_mut() else { unreachable!() };
-
-    *mode = match choice {
-        "hide" => None,
-        "show" => Some(ModeSection { extended: false }),
-        "extended" => Some(ModeSection { extended: true }),
-        v => return Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("invalid mode visibility '{v}'"))),
-    };
-
-    None
-}
-
-/// Parses the size command-line argument.
-fn parse_size<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Option<ParseResult>
-where
-    I: Iterator<Item = &'p str>,
-{
-    let Some(choice) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing size visibility"));
-    };
-
-    let Some(SubCommand::List(ListArguments { size, .. })) = arguments.command.as_mut() else { unreachable!() };
-
-    *size = match choice {
-        "hide" => None,
-        "simple" => Some(SizeSection::Simple),
-        "base-2" => Some(SizeSection::Base2),
-        "base-10" => Some(SizeSection::Base10),
-        v => return Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("invalid size visibility '{v}'"))),
-    };
-
-    None
+    Ok(())
 }
 
 /// Parses the created, accessed, and/or modified command-line argument.
-fn parse_time<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>, kind: TimeKind) -> Option<ParseResult>
+fn parse_time<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>, kind: TimeKind) -> Result<(), u8>
 where
     I: Iterator<Item = &'p str>,
 {
-    let Some(choice) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing time visibility"));
-    };
-
-    let Some(SubCommand::List(ListArguments { created, accessed, modified, .. })) = arguments.command.as_mut() else {
+    let Some(SubCommand::List(command)) = arguments.command.as_mut() else {
         unreachable!();
     };
 
     *(match kind {
-        TimeKind::Created => created,
-        TimeKind::Accessed => accessed,
-        TimeKind::Modified => modified,
-    }) = match choice {
-        "hide" => None,
-        "simple" => Some(TimeSection { kind, format: TimeFormat::Simple }),
-        "iso8601" => Some(TimeSection { kind, format: TimeFormat::Iso8601 }),
-        v => return Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("invalid time visibility '{v}'"))),
-    };
+        TimeKind::Created => &mut command.created,
+        TimeKind::Accessed => &mut command.accessed,
+        TimeKind::Modified => &mut command.modified,
+    }) = self::parse_assigned_value(parser, "time visibility", |value| match value {
+        "hide" => Some(None),
+        "simple" => Some(Some(TimeSection { kind, format: TimeFormat::Simple })),
+        "iso8601" => Some(Some(TimeSection { kind, format: TimeFormat::Iso8601 })),
+        _ => None,
+    })?;
 
-    None
+    Ok(())
 }
 
 /// Parses the user and/or group command-line argument.
-fn parse_owner<'p, I>(
-    arguments: &mut Arguments,
-    parser: &mut Parser<&'p str, I>,
-    kind: OwnerKind,
-) -> Option<ParseResult>
+fn parse_owner<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>, kind: OwnerKind) -> Result<(), u8>
 where
     I: Iterator<Item = &'p str>,
 {
-    let Some(choice) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing owner visibility"));
-    };
-
-    let Some(SubCommand::List(ListArguments { user, group, .. })) = arguments.command.as_mut() else { unreachable!() };
+    let Some(SubCommand::List(command)) = arguments.command.as_mut() else { unreachable!() };
 
     *(match kind {
-        OwnerKind::User => user,
-        OwnerKind::Group => group,
-    }) = match choice {
-        "hide" => None,
-        "id" => Some(OwnerSection { kind, format: OwnerFormat::Identifier }),
-        "name" => Some(OwnerSection { kind, format: OwnerFormat::Name }),
-        v => return Some(self::exit_and_print(ERROR_CLI_USAGE, format_args!("invalid owner visibility '{v}'"))),
-    };
+        OwnerKind::User => &mut command.user,
+        OwnerKind::Group => &mut command.group,
+    }) = self::parse_assigned_value(parser, "owner visibility", |value| match value {
+        "hide" => Some(None),
+        "id" => Some(Some(OwnerSection { kind, format: OwnerFormat::Identifier })),
+        "name" => Some(Some(OwnerSection { kind, format: OwnerFormat::Name })),
+        _ => None,
+    })?;
 
-    None
-}
-
-/// Parses the exclude command-line argument.
-fn parse_exclude<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Option<ParseResult>
-where
-    I: Iterator<Item = &'p str>,
-{
-    let Some(path) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing excluded path"));
-    };
-
-    arguments.excluded.get_or_insert_default().insert(match std::fs::canonicalize(path) {
-        Ok(path) => path.into_boxed_path(),
-        Err(error) => return Some(self::exit_and_print(ERROR_GENERIC, error)),
-    });
-
-    None
+    Ok(())
 }
 
 /// Parses the include command-line argument.
-fn parse_include<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Option<ParseResult>
+fn parse_inclusion<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>, invert: bool) -> Result<(), u8>
 where
     I: Iterator<Item = &'p str>,
 {
-    let Some(path) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing included path"));
+    let inclusion_set = if invert {
+        arguments.excluded.get_or_insert_default() //
+    } else {
+        arguments.included.get_or_insert_default()
     };
 
-    arguments.included.get_or_insert_default().insert(match std::fs::canonicalize(path) {
+    inclusion_set.insert(match std::fs::canonicalize(self::parse_assigned_value(parser, "path", Some)?) {
         Ok(path) => path.into_boxed_path(),
-        Err(error) => return Some(self::exit_and_print(ERROR_GENERIC, error)),
-    });
-
-    None
-}
-
-/// Parses the depth command-line argument.
-fn parse_depth<'p, I>(arguments: &mut Arguments, parser: &mut Parser<&'p str, I>) -> Option<ParseResult>
-where
-    I: Iterator<Item = &'p str>,
-{
-    let Some(choice) = (match parser.parse_next_assigned_value() {
-        Ok(choice) => choice,
-        Err(error) => return Some(self::exit_and_print(ERROR_CLI_USAGE, error)),
-    }) else {
-        return Some(self::exit_and_print(ERROR_CLI_USAGE, "missing traversal depth"));
-    };
-
-    let Some(SubCommand::Tree(TreeArguments { max_depth, .. })) = arguments.command.as_mut() else { unreachable!() };
-
-    *max_depth = Some(match choice.parse() {
-        Ok(value) => value,
         Err(error) => {
-            return Some(self::exit_and_print(ERROR_CLI_USAGE, match error.kind() {
-                IntErrorKind::Empty => "missing traversal depth",
-                IntErrorKind::PosOverflow => "depth is too large",
-                IntErrorKind::Zero | IntErrorKind::InvalidDigit | IntErrorKind::NegOverflow => {
-                    "depth must be a non-zero positive integer"
-                }
-                _ => unreachable!(),
-            }));
+            eprintln!("failed to resolve path: {error}");
+
+            return Err(ERROR_GENERIC);
         }
     });
 
-    None
+    Ok(())
 }

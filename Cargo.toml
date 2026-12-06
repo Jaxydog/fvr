@@ -29,7 +29,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 carp = { git = "https://github.com/Jaxydog/carp", version = "~0.1" }
 itoa = "~1.0"
-owo-colors = "~4.3"
+owo-colors = "~4.4"
 recomposition = { git = "https://github.com/Jaxydog/recomposition", version = "~0.1" }
 supports-color = "~3.0"
 time = { version = "~0.3", features = ["formatting", "local-offset", "macros"] }

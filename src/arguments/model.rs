@@ -165,24 +165,6 @@ pub enum SubCommand {
     Tree(TreeArguments),
 }
 
-impl SubCommand {
-    /// Returns `true` if the subcommand is [`List`].
-    ///
-    /// [`List`]: SubCommand::List
-    #[must_use]
-    pub const fn is_list(&self) -> bool {
-        matches!(self, Self::List(..))
-    }
-
-    /// Returns `true` if the subcommand is [`Tree`].
-    ///
-    /// [`Tree`]: SubCommand::Tree
-    #[must_use]
-    pub const fn is_tree(&self) -> bool {
-        matches!(self, Self::Tree(..))
-    }
-}
-
 /// The program's command-line arguments for the list subcommand.
 #[derive(Debug, Default)]
 pub struct ListArguments {

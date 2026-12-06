@@ -24,11 +24,10 @@
 // General lints
 #![warn(clippy::cargo, clippy::nursery, clippy::pedantic, missing_docs)]
 // Feature gates
-#![feature(can_vector, io_error_more, path_absolute_method, path_trailing_sep, slice_split_once, write_all_vectored)]
+#![feature(can_vector, io_error_more, path_absolute_method, path_trailing_sep, write_all_vectored)]
 
 use std::process::ExitCode;
 
-use self::arguments::ParseResult;
 use self::arguments::model::SubCommand;
 
 mod arguments;
@@ -53,8 +52,8 @@ mod exit_codes {
 
 fn main() -> ExitCode {
     let arguments = match self::arguments::parse_arguments() {
-        ParseResult::Ok(arguments) => arguments,
-        ParseResult::Exit(code) => return ExitCode::from(code),
+        Ok(arguments) => arguments,
+        Err(code) => return ExitCode::from(code),
     };
 
     if let Err(error) = match &arguments.command {
