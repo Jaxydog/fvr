@@ -18,9 +18,10 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr};
 use std::fs::Metadata;
 use std::io::{Result, StdoutLock};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::rc::Rc;
@@ -86,22 +87,49 @@ pub struct OwnerSection {
 }
 
 impl OwnerSection {
+    /// Fetches a user's name by their UID.
+    #[expect(unsafe_code, reason = "required to resolve user names by their uid")]
+    fn get_uid(uid: libc::uid_t) -> Option<Rc<OsStr>> {
+        // Safety: we properly handle potential errors below.
+        let passwd_ptr = unsafe { libc::getpwuid(uid) };
+
+        if passwd_ptr.is_null() {
+            None
+        } else {
+            // Safety: this is guaranteed to not be null and is a valid `passwd` struct as guaranteed by `getpwuid`.
+            let passwd = unsafe { passwd_ptr.read() };
+            // Safety: this field represents a `char *`, or a C string.
+            let string = unsafe { CStr::from_ptr(passwd.pw_name) };
+
+            Some(Rc::from(OsStr::from_bytes(string.to_bytes())))
+        }
+    }
+
+    /// Fetches a group's name by its GID.
+    #[expect(unsafe_code, reason = "required to resolve group names by their gid")]
+    fn get_gid(gid: libc::gid_t) -> Option<Rc<OsStr>> {
+        // Safety: we properly handle potential errors below.
+        let group_ptr = unsafe { libc::getgrgid(gid) };
+
+        if group_ptr.is_null() {
+            None
+        } else {
+            // Safety: this is guaranteed to not be null and is a valid `group` struct as guaranteed by `getgrgid`.
+            let group = unsafe { group_ptr.read() };
+            // Safety: this field represents a `char *`, or a C string.
+            let string = unsafe { CStr::from_ptr(group.gr_name) };
+
+            Some(Rc::from(OsStr::from_bytes(string.to_bytes())))
+        }
+    }
+
     /// Returns the name associated with the given identifier.
     fn resolve_name(self, id: u32) -> Option<Rc<OsStr>> {
-        #[inline]
-        fn get_user(uid: u32) -> Option<Rc<OsStr>> {
-            uzers::get_user_by_uid(uid).map(|user| user.name().into())
-        }
-        #[inline]
-        fn get_group(gid: u32) -> Option<Rc<OsStr>> {
-            uzers::get_group_by_gid(gid).map(|group| group.name().into())
-        }
-
         #[expect(clippy::type_complexity, reason = "this is a fairly trivial function pointer type")]
         let (name_cache, get): (_, fn(u32) -> Option<Rc<OsStr>>) = if matches!(self.kind, Kind::User) {
-            (&USER_CACHE, get_user) //
+            (&USER_CACHE, Self::get_uid) //
         } else {
-            (&GROUP_CACHE, get_group)
+            (&GROUP_CACHE, Self::get_gid)
         };
 
         name_cache.with_borrow_mut(|cache| cache.entry(id).or_insert_with(|| get(id)).to_owned())
