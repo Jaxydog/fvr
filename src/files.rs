@@ -23,36 +23,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use libc::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IXGRP, S_IXOTH, S_IXUSR};
 use recomposition::filter::Filter;
 use recomposition::sort::{ListSortExt, Sort};
-
-/// The bit pattern for a socket filetype.
-pub const FILETYPE_SOCKET: u32 = 0o140_000;
-/// The bit pattern for a symbolic link filetype.
-pub const FILETYPE_SYMBOLIC_LINK: u32 = 0o120_000;
-/// The bit pattern for a file filetype.
-pub const FILETYPE_FILE: u32 = 0o100_000;
-/// The bit pattern for a block device filetype.
-pub const FILETYPE_BLOCK_DEVICE: u32 = 0o060_000;
-/// The bit pattern for a directory filetype.
-pub const FILETYPE_DIRECTORY: u32 = 0o040_000;
-/// The bit pattern for a character device filetype.
-pub const FILETYPE_CHARACTER_DEVICE: u32 = 0o020_000;
-/// The bit pattern for a FIFO pipe filetype.
-pub const FILETYPE_FIFO_PIPE: u32 = 0o010_000;
-
-/// The bits set for read permissions.
-pub const PERMISSION_READ: u32 = 0o000_444;
-/// The bits set for write permissions.
-pub const PERMISSION_WRITE: u32 = 0o000_222;
-/// The bits set for execute permissions.
-pub const PERMISSION_EXECUTE: u32 = 0o000_111;
-/// The bits set for set-user-ID permissions.
-pub const PERMISSION_SET_UID: u32 = 0o004_000;
-/// The bits set for set-group-ID permissions.
-pub const PERMISSION_SET_GID: u32 = 0o002_000;
-/// The bits set for sticky permissions.
-pub const PERMISSION_STICKY: u32 = 0o001_000;
 
 /// An entry returned by a visit call.
 #[derive(Clone, Debug)]
@@ -121,26 +94,28 @@ where
     /// Returns `true` if this entry represents a directory.
     #[inline]
     pub fn is_dir(&self) -> bool {
-        self.data.as_ref().map_or_else(|| self.path.is_dir(), |data| data.filetype().is_directory())
+        self.data.as_ref().map_or_else(|| self.path.is_dir(), |data| data.mode & S_IFMT == S_IFDIR)
     }
 
     /// Returns `true` if this entry represents a file.
     #[inline]
     pub fn is_file(&self) -> bool {
-        self.data.as_ref().map_or_else(|| self.path.is_file(), |data| data.filetype().is_file())
+        self.data.as_ref().map_or_else(|| self.path.is_file(), |data| data.mode & S_IFMT == S_IFREG)
     }
 
     /// Returns `true` if this entry represents a symbolic link.
     #[inline]
     pub fn is_symlink(&self) -> bool {
-        self.data.as_ref().map_or_else(|| self.path.is_symlink(), |data| data.filetype().is_symbolic_link())
+        self.data.as_ref().map_or_else(|| self.path.is_symlink(), |data| data.mode & S_IFMT == S_IFLNK)
     }
 
     /// Returns `true` if this entry has an executable flag set.
     #[inline]
     #[must_use]
     pub fn is_executable(&self) -> bool {
-        self.data.as_ref().is_some_and(|data| data.permissions().has(PERMISSION_EXECUTE))
+        self.data
+            .as_ref()
+            .is_some_and(|data| data.mode & S_IXUSR != 0 || data.mode & S_IXGRP != 0 || data.mode & S_IXOTH != 0)
     }
 
     /// Returns `true` if this entry is considered 'hidden' based off its filename.
@@ -209,137 +184,6 @@ impl EntryMetadata {
             uid: metadata.uid(),
             gid: metadata.gid(),
         }
-    }
-
-    /// Returns the filetype of this [`EntryMetadata`].
-    #[must_use]
-    pub const fn filetype(&self) -> Filetype {
-        Filetype(self.mode)
-    }
-
-    /// Returns the permissions of this [`EntryMetadata`].
-    #[must_use]
-    pub const fn permissions(&self) -> Permissions {
-        Permissions(self.mode)
-    }
-}
-
-/// Provides getters for filetype values.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Filetype(pub(super) u32);
-
-impl Filetype {
-    /// Returns the bit pattern that represents the mode's filetype.
-    #[inline]
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0 & 0xF000
-    }
-
-    /// Returns whether the mode's filetype matches the expected value.
-    #[inline]
-    #[must_use]
-    pub const fn has(self, kind: u32) -> bool {
-        self.get() == kind
-    }
-
-    /// Returns whether this mode is a symbolic link.
-    #[inline]
-    #[must_use]
-    pub const fn is_symbolic_link(self) -> bool {
-        self.has(self::FILETYPE_SYMBOLIC_LINK)
-    }
-
-    /// Returns whether this mode is a file.
-    #[inline]
-    #[must_use]
-    pub const fn is_file(self) -> bool {
-        self.has(self::FILETYPE_FILE)
-    }
-
-    /// Returns whether this mode is a directory.
-    #[inline]
-    #[must_use]
-    pub const fn is_directory(self) -> bool {
-        self.has(self::FILETYPE_DIRECTORY)
-    }
-}
-
-/// Provides getters for permission values.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Permissions(pub(super) u32);
-
-impl Permissions {
-    /// Returns the bit collection that contains the mode's permissions.
-    #[inline]
-    #[must_use]
-    pub const fn get(self) -> u32 {
-        self.0 & 0o007_777
-    }
-
-    /// Returns the bit collection that contains the mode's extra permissions.
-    #[inline]
-    #[must_use]
-    pub const fn get_extra(self) -> u32 {
-        self.0 & 0o007_000
-    }
-
-    /// Returns the bit collection that contains the mode's owner permissions.
-    #[inline]
-    #[must_use]
-    pub const fn get_owner(self) -> u32 {
-        self.0 & 0o000_700
-    }
-
-    /// Returns the bit collection that contains the mode's group permissions.
-    #[inline]
-    #[must_use]
-    pub const fn get_group(self) -> u32 {
-        self.0 & 0o000_070
-    }
-
-    /// Returns the bit collection that contains the mode's other permissions.
-    #[inline]
-    #[must_use]
-    pub const fn get_other(self) -> u32 {
-        self.0 & 0o000_007
-    }
-
-    /// Returns whether the mode's permissions contain the expected value.
-    #[inline]
-    #[must_use]
-    pub const fn has(self, kind: u32) -> bool {
-        (self.get() & kind) != 0
-    }
-
-    /// Returns whether the mode's extra permissions contain the expected value.
-    #[inline]
-    #[must_use]
-    pub const fn has_extra(self, kind: u32) -> bool {
-        (self.get_extra() & kind) != 0
-    }
-
-    /// Returns whether the mode's owner permissions contain the expected value.
-    #[inline]
-    #[must_use]
-    pub const fn has_owner(self, kind: u32) -> bool {
-        (self.get_owner() & kind) != 0
-    }
-
-    /// Returns whether the mode's group permissions contain the expected value.
-    #[inline]
-    #[must_use]
-    pub const fn has_group(self, kind: u32) -> bool {
-        (self.get_group() & kind) != 0
-    }
-
-    /// Returns whether the mode's other permissions contain the expected value.
-    #[inline]
-    #[must_use]
-    pub const fn has_other(self, kind: u32) -> bool {
-        (self.get_other() & kind) != 0
     }
 }
 

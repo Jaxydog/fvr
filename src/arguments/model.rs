@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::num::NonZero;
 use std::path::Path;
 
+use libc::{S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use recomposition::sort::Sort;
 
 use crate::files::EntryMetadata;
@@ -142,15 +143,15 @@ impl Sort<(Box<Path>, EntryMetadata)> for SortOrderType {
                 .compare(&lhs.0, &rhs.0),
             Self::Directory => recomposition::sort::order()
                 .reverse()
-                .map(|data: &EntryMetadata| data.filetype().is_directory())
+                .map(|data: &EntryMetadata| data.mode & S_IFMT == S_IFDIR)
                 .compare(&lhs.1, &rhs.1),
             Self::File => recomposition::sort::order()
                 .reverse()
-                .map(|data: &EntryMetadata| data.filetype().is_file())
+                .map(|data: &EntryMetadata| data.mode & S_IFMT == S_IFREG)
                 .compare(&lhs.1, &rhs.1),
             Self::SymbolicLink => recomposition::sort::order()
                 .reverse()
-                .map(|data: &EntryMetadata| data.filetype().is_symbolic_link())
+                .map(|data: &EntryMetadata| data.mode & S_IFMT == S_IFLNK)
                 .compare(&lhs.1, &rhs.1),
         }
     }

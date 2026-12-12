@@ -21,7 +21,7 @@ use std::path::Path;
 use recomposition::filter::Filter;
 
 use super::Section;
-use crate::files::{Entry, EntryMetadata, Filetype, Permissions};
+use crate::files::{Entry, EntryMetadata};
 use crate::{color_bytes, writev};
 
 /// The byte used to represent a block device.
@@ -64,44 +64,40 @@ pub struct ModeSection {
 
 impl ModeSection {
     /// Returns the ASCII flag character for the filetype.
-    const fn get_filetype_flag(filetype: Filetype) -> u8 {
-        use crate::files::{
-            FILETYPE_BLOCK_DEVICE, FILETYPE_CHARACTER_DEVICE, FILETYPE_DIRECTORY, FILETYPE_FIFO_PIPE, FILETYPE_FILE,
-            FILETYPE_SOCKET, FILETYPE_SYMBOLIC_LINK,
-        };
+    const fn get_filetype_flag(mode: u32) -> u8 {
+        use libc::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 
-        match filetype.get() {
-            FILETYPE_FILE => FILETYPE_FLAG_FILE,
-            FILETYPE_DIRECTORY => FILETYPE_FLAG_DIRECTORY,
-            FILETYPE_SYMBOLIC_LINK => FILETYPE_FLAG_SYMBOLIC_LINK,
-            FILETYPE_FIFO_PIPE => FILETYPE_FLAG_FIFO_PIPE,
-            FILETYPE_SOCKET => FILETYPE_FLAG_SOCKET,
-            FILETYPE_BLOCK_DEVICE => FILETYPE_FLAG_BLOCK_DEVICE,
-            FILETYPE_CHARACTER_DEVICE => FILETYPE_FLAG_CHARACTER_DEVICE,
+        match mode & S_IFMT {
+            S_IFREG => FILETYPE_FLAG_FILE,
+            S_IFDIR => FILETYPE_FLAG_DIRECTORY,
+            S_IFLNK => FILETYPE_FLAG_SYMBOLIC_LINK,
+            S_IFIFO => FILETYPE_FLAG_FIFO_PIPE,
+            S_IFSOCK => FILETYPE_FLAG_SOCKET,
+            S_IFBLK => FILETYPE_FLAG_BLOCK_DEVICE,
+            S_IFCHR => FILETYPE_FLAG_CHARACTER_DEVICE,
             _ => FILETYPE_FLAG_UNKNOWN,
         }
     }
 
     /// Returns the ASCII flag characters for each permission.
-    const fn get_permission_flags(permissions: Permissions) -> [u8; 12] {
-        use crate::files::{
-            PERMISSION_EXECUTE, PERMISSION_READ, PERMISSION_SET_GID, PERMISSION_SET_UID, PERMISSION_STICKY,
-            PERMISSION_WRITE,
+    const fn get_permission_flags(mode: u32) -> [u8; 12] {
+        use libc::{
+            S_IRGRP, S_IROTH, S_IRUSR, S_ISGID, S_ISUID, S_ISVTX, S_IWGRP, S_IWOTH, S_IWUSR, S_IXGRP, S_IXOTH, S_IXUSR,
         };
 
         [
-            if permissions.has_extra(PERMISSION_SET_UID) { PERMISSION_FLAG_SETUID } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_extra(PERMISSION_SET_GID) { PERMISSION_FLAG_SETGID } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_extra(PERMISSION_STICKY) { PERMISSION_FLAG_STICKY } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_owner(PERMISSION_READ) { PERMISSION_FLAG_READ } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_owner(PERMISSION_WRITE) { PERMISSION_FLAG_WRITE } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_owner(PERMISSION_EXECUTE) { PERMISSION_FLAG_EXECUTE } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_group(PERMISSION_READ) { PERMISSION_FLAG_READ } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_group(PERMISSION_WRITE) { PERMISSION_FLAG_WRITE } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_group(PERMISSION_EXECUTE) { PERMISSION_FLAG_EXECUTE } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_other(PERMISSION_READ) { PERMISSION_FLAG_READ } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_other(PERMISSION_WRITE) { PERMISSION_FLAG_WRITE } else { PERMISSION_FLAG_EMPTY },
-            if permissions.has_other(PERMISSION_EXECUTE) { PERMISSION_FLAG_EXECUTE } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_ISUID != 0 { PERMISSION_FLAG_SETUID } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_ISGID != 0 { PERMISSION_FLAG_SETGID } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_ISVTX != 0 { PERMISSION_FLAG_STICKY } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IRUSR != 0 { PERMISSION_FLAG_READ } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IWUSR != 0 { PERMISSION_FLAG_WRITE } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IXUSR != 0 { PERMISSION_FLAG_EXECUTE } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IRGRP != 0 { PERMISSION_FLAG_READ } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IWGRP != 0 { PERMISSION_FLAG_WRITE } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IXGRP != 0 { PERMISSION_FLAG_EXECUTE } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IROTH != 0 { PERMISSION_FLAG_READ } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IWOTH != 0 { PERMISSION_FLAG_WRITE } else { PERMISSION_FLAG_EMPTY },
+            if mode & S_IXOTH != 0 { PERMISSION_FLAG_EXECUTE } else { PERMISSION_FLAG_EMPTY },
         ]
     }
 }
@@ -111,8 +107,8 @@ impl Section for ModeSection {
     where
         F: Filter<(Box<Path>, EntryMetadata)>,
     {
-        let filetype = Self::get_filetype_flag(entry.data.as_ref().map_or_default(EntryMetadata::filetype));
-        let permissions = Self::get_permission_flags(entry.data.as_ref().map_or_default(EntryMetadata::permissions));
+        let filetype = Self::get_filetype_flag(entry.data.as_ref().map_or_default(|data| data.mode));
+        let permissions = Self::get_permission_flags(entry.data.as_ref().map_or_default(|data| data.mode));
         let permissions = if self.extended { &permissions } else { &permissions[3 ..] };
 
         if !color {
